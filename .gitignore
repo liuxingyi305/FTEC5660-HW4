@@ -1,0 +1,10 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+
+# Local experiment backups
+hw4_*.py
+
+# Local test output
+results.csv

@@ -42,27 +42,454 @@ def table_to_text(table_html: str) -> str:
     every cell unchanged, and include the caption (it holds the unit) in the output. Do not call the
     LLM here.
     """
-    ### YOUR CODE HERE
-    return ""
+    from bs4 import BeautifulSoup
 
+    soup = BeautifulSoup(table_html, "lxml")
+    table = soup.find("table")
+    if table is None:
+        return ""
 
+    def cell_text(cell):
+        return " ".join(cell.stripped_strings).strip()
+
+    def expand_rows(rows):
+        expanded = []
+        active = {}
+
+        for row in rows:
+            slots = {}
+            next_active = {}
+
+            for col, (remaining, value) in active.items():
+                slots[col] = value
+                if remaining > 1:
+                    next_active[col] = (remaining - 1, value)
+
+            cursor = 0
+            cells = row.find_all(["th", "td"], recursive=False)
+
+            for cell in cells:
+                try:
+                    colspan = max(1, int(cell.get("colspan", 1)))
+                except (TypeError, ValueError):
+                    colspan = 1
+
+                try:
+                    rowspan = max(1, int(cell.get("rowspan", 1)))
+                except (TypeError, ValueError):
+                    rowspan = 1
+
+                while any(
+                    col in slots
+                    for col in range(cursor, cursor + colspan)
+                ):
+                    cursor += 1
+
+                value = cell_text(cell)
+
+                for col in range(cursor, cursor + colspan):
+                    slots[col] = value
+                    if rowspan > 1:
+                        next_active[col] = (rowspan - 1, value)
+
+                cursor += colspan
+
+            if slots:
+                width = max(slots) + 1
+                expanded.append([slots.get(i, "") for i in range(width)])
+            else:
+                expanded.append([])
+
+            active = next_active
+
+        return expanded
+
+    caption_tag = table.find("caption")
+    caption = cell_text(caption_tag) if caption_tag else ""
+
+    all_rows = table.find_all("tr")
+    if not all_rows:
+        return f"Caption: {caption}" if caption else ""
+
+    thead = table.find("thead")
+    if thead:
+        header_rows = thead.find_all("tr")
+    else:
+        # Without <thead>, use the first row as the header.
+        header_rows = [all_rows[0]]
+
+    header_grid = expand_rows(header_rows)
+    width = max((len(row) for row in header_grid), default=0)
+
+    headers = []
+    for col in range(width):
+        parts = []
+        for row in header_grid:
+            value = row[col].strip() if col < len(row) else ""
+            if value and value not in parts:
+                parts.append(value)
+        headers.append(" ".join(parts))
+
+    header_ids = {id(row) for row in header_rows}
+    data_rows = [row for row in all_rows if id(row) not in header_ids]
+    data_grid = expand_rows(data_rows)
+
+    lines = []
+    if caption:
+        lines.append(f"Caption: {caption}")
+
+    for row, values in zip(data_rows, data_grid):
+        cells = row.find_all(["th", "td"], recursive=False)
+        if not cells or not values:
+            continue
+
+        # A single cell spanning the table width is treated as a section heading.
+        try:
+            group_colspan = int(cells[0].get("colspan", 1))
+        except (TypeError, ValueError):
+            group_colspan = 1
+
+        if len(cells) == 1 and group_colspan > 1:
+            heading = cell_text(cells[0])
+            if heading:
+                lines.append(heading)
+            continue
+
+        label_col = next(
+            (i for i, value in enumerate(values) if value.strip()),
+            None
+        )
+        if label_col is None:
+            continue
+
+        row_label = values[label_col].strip()
+        current_line = row_label
+
+        for col, value in enumerate(values):
+            if col == label_col or not value.strip():
+                continue
+
+            column_header = (
+                headers[col]
+                if col < len(headers) and headers[col]
+                else f"Column {col + 1}"
+            )
+
+            part = f"{column_header}: {value.strip()}"
+            candidate = f"{current_line} | {part}"
+
+            # Keep each output line within 400 characters where possible.
+            # If a single row is too long, split it while repeating its row label.
+            if len(candidate) > 400 and current_line != row_label:
+                lines.append(current_line)
+                current_line = row_label
+                candidate = f"{current_line} | {part}"
+
+            current_line = candidate
+
+        if current_line:
+            lines.append(current_line)
+
+    return "\n".join(lines)
 def chunk_document(file_name: str, html: str) -> list[Document]:
     """Task 1.2: split one document into chunks of at most MAX_CHUNK_CHARS characters.
 
     Every chunk needs the metadata "source" (= file_name), "company", "fiscal_year" (an int) and
     "doc_type" (one of DOC_TYPES). Do not call the LLM here.
     """
-    ### YOUR CODE HERE
-    return []
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html, "lxml")
+
+    def get_text(tag):
+        return tag.get_text(" ", strip=True) if tag else ""
+
+    title = get_text(soup.find("title"))
+    h1 = get_text(soup.find("h1"))
+    h2 = get_text(soup.find("h2"))
+    subtitle = get_text(soup.select_one(".subtitle"))
+    broker = get_text(soup.select_one(".broker"))
+
+    identifying_text = " ".join(
+        [title, h1, h2, subtitle, broker]
+    ).casefold()
+
+    # Determine document type.
+    if re.search(r"\bannual\s+report\b", identifying_text):
+        doc_type = "annual_report"
+    elif re.search(r"\bearnings\s+(?:conference\s+)?call\b", identifying_text):
+        doc_type = "earnings_call"
+    elif re.search(
+        r"\bequity\s+research\b|\bresults\s+review\b",
+        identifying_text
+    ):
+        doc_type = "research_report"
+    else:
+        raise ValueError(
+            f"Cannot determine document type for {file_name}"
+        )
+
+    if doc_type not in DOC_TYPES:
+        raise ValueError(f"Unsupported document type: {doc_type}")
+
+    # Extract the company under review from the main heading.
+    company = re.sub(r"\s*\([^)]*\)\s*$", "", h1).strip()
+
+    if not company:
+        raise ValueError(f"Cannot determine company for {file_name}")
+
+    # Extract the fiscal year.
+    year_text = " ".join([title, h2, subtitle])
+
+    if doc_type == "annual_report":
+        year_match = re.search(
+            r"\bannual\s+report\s+(20\d{2})\b",
+            year_text,
+            flags=re.IGNORECASE
+        )
+    elif doc_type == "earnings_call":
+        year_match = re.search(
+            r"\bfull\s+year\s+(20\d{2})\b",
+            year_text,
+            flags=re.IGNORECASE
+        )
+        if not year_match:
+            year_match = re.search(
+                r"\b(20\d{2})\s+earnings\b",
+                year_text,
+                flags=re.IGNORECASE
+            )
+    else:
+        year_match = re.search(
+            r"\bFY\s*[-:]?\s*(20\d{2})\b",
+            year_text,
+            flags=re.IGNORECASE
+        )
+
+    if not year_match:
+        raise ValueError(
+            f"Cannot determine fiscal year for {file_name}"
+        )
+
+    fiscal_year = int(year_match.group(1))
+
+    # Remove non-content elements.
+    for tag in soup.find_all(["nav", "script", "style", "noscript"]):
+        tag.decompose()
+
+    # Convert tables using Task 1.1.
+    for table in list(soup.find_all("table")):
+        converted = table_to_text(str(table))
+        if converted:
+            table.replace_with(converted)
+        else:
+            table.decompose()
+
+    full_text = soup.get_text(separator="\n", strip=True)
+
+    lines = [
+        line.strip()
+        for line in full_text.splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+        raise ValueError(f"No text extracted from {file_name}")
+
+    # Split long lines without discarding content.
+    units = []
+
+    for line in lines:
+        while len(line) > MAX_CHUNK_CHARS:
+            split_at = line.rfind(" ", 0, MAX_CHUNK_CHARS + 1)
+
+            if split_at <= 0:
+                split_at = MAX_CHUNK_CHARS
+
+            units.append(line[:split_at].strip())
+            line = line[split_at:].strip()
+
+        if line:
+            units.append(line)
+
+    metadata = {
+        "source": file_name,
+        "company": company,
+        "fiscal_year": fiscal_year,
+        "doc_type": doc_type,
+    }
+
+    # Combine lines into chunks of at most MAX_CHUNK_CHARS.
+    chunks = []
+    current_parts = []
+    current_length = 0
+
+    for unit in units:
+        added_length = len(unit) if not current_parts else len(unit) + 1
+
+        if (
+            current_parts
+            and current_length + added_length > MAX_CHUNK_CHARS
+        ):
+            chunks.append(
+                Document(
+                    page_content="\n".join(current_parts),
+                    metadata=metadata.copy()
+                )
+            )
+            current_parts = []
+            current_length = 0
+            added_length = len(unit)
+
+        current_parts.append(unit)
+        current_length += added_length
+
+    if current_parts:
+        chunks.append(
+            Document(
+                page_content="\n".join(current_parts),
+                metadata=metadata.copy()
+            )
+        )
+
+    return chunks
+
 
 
 def parse_query(question: str) -> dict:
-    """Task 2.2: {"companies": [names], "fiscal_year": int or None, "doc_type": one of DOC_TYPES}.
+    """Task 2.2: extract companies, fiscal year and document type."""
+    question = str(question or "").strip()
 
-    The rules for each field are under Task 2.2 in the handout. You may use make_llm() here.
-    """
-    ### YOUR CODE HERE
-    return {}
+    # Ask the LLM to identify company entities only.
+    prompt = (
+        "Extract every company explicitly mentioned in the question below.\n"
+        "Return ONLY a valid JSON object in this exact format: "
+        '{"companies": ["Company A", "Company B"]}\n'
+        "Rules:\n"
+        "- Include every company mentioned, even if it may not exist in the corpus.\n"
+        "- Preserve each company's name as written in the question.\n"
+        "- Do not include brokers, investment banks, research firms, auditors, "
+        "or other non-company organizations.\n"
+        "- Do not invent companies.\n"
+        "- If no company is mentioned, return an empty list.\n"
+        f"Question: {question}"
+    )
+
+    companies = []
+
+    # Exclude organizations that only provide ratings or forecasts.
+    excluded_names = set()
+    provider_patterns = [
+        r"\bdid\s+(.+?)\s+give\s+",
+        r"\b(?:forecast|rating|target price|price target)\s+for\s+.+?\s+by\s+(.+?)(?:[?.]|$)",
+        r"\b(?:research report|results review)\s+(?:for|on)\s+.+?\s+by\s+(.+?)(?:[?.]|$)",
+    ]
+
+    for pattern in provider_patterns:
+        for provider in re.findall(pattern, question, flags=re.IGNORECASE):
+            provider_key = company_key(provider.strip())
+            if provider_key:
+                excluded_names.add(provider_key)
+
+    try:
+        response = make_llm(
+            temperature=0.0,
+            thinking=False,
+            max_tokens=256
+        ).invoke(prompt)
+
+        raw = str(response.content).strip()
+        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
+        data = json.loads(match.group(0) if match else raw)
+
+        candidates = data.get("companies", []) if isinstance(data, dict) else []
+        if isinstance(candidates, list):
+            seen = set()
+            for item in candidates:
+                if not isinstance(item, str) or not item.strip():
+                    continue
+                name = item.strip()
+                key = company_key(name)
+                if key and key not in seen and key not in excluded_names:
+                    companies.append(name)
+                    seen.add(key)
+    except Exception:
+        companies = []
+
+    # Extract the year explicitly stated in the question.
+    year_match = re.search(
+        r"\b(?:FY|fiscal\s+year)\s*[-:]?\s*((?:19|20)\d{2})\b",
+        question,
+        flags=re.IGNORECASE
+    )
+    if year_match is None:
+        year_match = re.search(
+            r"\b(?:31\s+)?(?:December|Dec)\s+\d{1,2},?\s*((?:19|20)\d{2})\b",
+            question,
+            flags=re.IGNORECASE
+        )
+    if year_match is None:
+        year_match = re.search(
+            r"\b(?:19|20)\d{2}\b",
+            question
+        )
+
+    fiscal_year = int(year_match.group(1) if year_match.lastindex else year_match.group(0)) if year_match else None
+
+    # Classify the requested document type using the question wording.
+    q = question.casefold()
+    if "earnings call" in q or "conference call" in q:
+        doc_type = "earnings_call"
+    elif any(term in q for term in (
+        "research report", "results review", "target price",
+        "price target", "rating", "forecast"
+    )):
+        doc_type = "research_report"
+    else:
+        doc_type = "annual_report"
+
+    return {
+        "companies": companies,
+        "fiscal_year": fiscal_year,
+        "doc_type": doc_type
+    }
+
+
+def _expand_token(token: str) -> list[str]:
+    """Return the original token and conservative morphological variants."""
+    variants = {token}
+
+    if len(token) > 4 and token.endswith("ies"):
+        variants.add(token[:-3] + "y")
+
+    if len(token) > 5 and token.endswith("ing"):
+        stem = token[:-3]
+        variants.add(stem)
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            variants.add(stem[:-1])
+
+    if len(token) > 4 and token.endswith("ed"):
+        stem = token[:-2]
+        variants.add(stem)
+        if len(stem) >= 2 and stem[-1] == stem[-2]:
+            variants.add(stem[:-1])
+
+    if (
+        len(token) > 3
+        and token.endswith("s")
+        and not token.endswith(("ss", "is", "us"))
+    ):
+        variants.add(token[:-1])
+
+    return sorted(variants)
+
+
+def _expand_tokens(text: str) -> list[str]:
+    tokens = re.findall(r"[a-z0-9]+", squash(text))
+    expanded = []
+    for token in tokens:
+        expanded.extend(_expand_token(token))
+    return expanded
 
 
 def build_index(chunks: list[Document]) -> Any:
@@ -70,8 +497,17 @@ def build_index(chunks: list[Document]) -> Any:
 
     Return anything retrieve() needs: a BM25 or TF-IDF index, the chunks grouped by metadata, ...
     """
-    ### YOUR CODE HERE
-    return None
+    from rank_bm25 import BM25Okapi
+
+    chunks = list(chunks)
+    tokenized = [_expand_tokens(chunk.page_content) for chunk in chunks]
+    bm25 = BM25Okapi(tokenized) if any(tokenized) else None
+
+    return {
+        "chunks": chunks,
+        "tokenized": tokenized,
+        "bm25": bm25
+    }
 
 
 def retrieve(index: Any, question: str) -> list[Document]:
@@ -79,8 +515,198 @@ def retrieve(index: Any, question: str) -> list[Document]:
 
     Return [] when the corpus cannot answer the question: the generator then answers NOT_FOUND.
     """
-    ### YOUR CODE HERE
-    return []
+    chunks = index.get("chunks", [])
+    bm25 = index.get("bm25")
+    if not chunks or bm25 is None:
+        return []
+
+    parsed = parse_query(question)
+    companies = parsed.get("companies") or []
+    if isinstance(companies, str):
+        companies = [companies]
+
+    company_keys = {
+        company_key(name)
+        for name in companies
+        if company_key(name)
+    }
+
+    fiscal_year = as_year(parsed.get("fiscal_year"))
+    doc_type = parsed.get("doc_type")
+
+    # Company identity remains a strict filter.
+    eligible = list(range(len(chunks)))
+    if company_keys:
+        company_matches = [
+            i for i in eligible
+            if company_key(chunks[i].metadata.get("company", "")) in company_keys
+        ]
+        if not company_matches:
+            return []
+        eligible = company_matches
+
+    # Report year may differ from the financial period asked about.
+    # Apply it only when it leaves at least one candidate.
+    if fiscal_year is not None:
+        year_matches = [
+            i for i in eligible
+            if as_year(chunks[i].metadata.get("fiscal_year")) == fiscal_year
+        ]
+        if year_matches:
+            eligible = year_matches
+
+    # The inferred document type may be imperfect.
+    # Keep the previous candidate set if this filter matches nothing.
+    if doc_type in DOC_TYPES:
+        type_matches = [
+            i for i in eligible
+            if chunks[i].metadata.get("doc_type") == doc_type
+        ]
+        if type_matches:
+            eligible = type_matches
+
+    query_tokens = re.findall(r"[a-z0-9]+", squash(question))
+    if not query_tokens:
+        return []
+
+    # Company names and dates are handled by metadata filters.
+    company_tokens = {
+        token
+        for name in companies
+        for token in re.findall(r"[a-z0-9]+", squash(name))
+    }
+
+    ranking_stopwords = {
+        "which", "what", "who", "when", "where", "why", "how",
+        "much", "many", "did", "does", "do", "is", "are",
+        "was", "were", "has", "have", "had", "the", "a", "an",
+        "of", "in", "on", "at", "by", "for", "from", "to",
+        "and", "or", "more", "less", "than", "between", "as",
+        "it", "its", "their", "this", "that", "with",
+        "company", "companies", "compare", "compared",
+        "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november",
+        "december"
+    }
+
+    ranking_tokens = [
+        token
+        for token in query_tokens
+        if token not in ranking_stopwords
+        and token not in company_tokens
+        and not token.isdigit()
+        and not re.fullmatch(r"(?:fy)?(?:19|20)\d{2}", token)
+    ]
+
+    if not ranking_tokens:
+        ranking_tokens = query_tokens
+
+    # Use the same token expansion as the corpus index.
+    expanded_query_tokens = [
+        variant
+        for token in ranking_tokens
+        for variant in _expand_token(token)
+    ]
+
+    scores = bm25.get_scores(expanded_query_tokens)
+    ranked = sorted(
+        eligible,
+        key=lambda i: scores[i],
+        reverse=True
+    )
+    ranked = [i for i in ranked if scores[i] > 0]
+
+    if not ranked:
+        return []
+
+    selected = []
+
+    # For comparison questions, try to include each requested company.
+    for company in companies:
+        key = company_key(company)
+        if not key:
+            continue
+
+        best = next(
+            (
+                i for i in ranked
+                if company_key(chunks[i].metadata.get("company", "")) == key
+                and i not in selected
+            ),
+            None
+        )
+
+        if best is not None and len(selected) < MAX_RETRIEVED:
+            selected.append(best)
+
+    # Fill remaining slots with the highest-scoring chunks.
+    for i in ranked:
+        if i not in selected:
+            selected.append(i)
+        if len(selected) >= MAX_RETRIEVED:
+            break
+
+    selected_chunks = [chunks[i] for i in selected]
+
+    # Task 3: conservatively verify whether retrieved passages
+    # contain direct evidence for the question.
+    verification_prompt = f"""You are checking whether retrieved company-report passages
+contain sufficient evidence to answer the exact question.
+
+Question:
+{question}
+
+Retrieved passages:
+{format_context(selected_chunks)}
+
+Check the following:
+
+- The evidence must refer to the exact company or companies in the question.
+- The evidence must disclose the exact metric requested, not merely mention
+  a related topic or metric.
+- The requested fiscal year or reporting date must be explicitly connected
+  to the requested metric and its value.
+- A requested year's actual figure may appear in a later report's
+  comparative columns. This is valid evidence even if the report metadata
+  year is later.
+- Do not use figures from other years as substitutes for the requested year.
+- For questions asking for historical reported results, forecasts or
+  estimates cannot substitute for actual reported figures.
+- For comparisons, sufficient evidence must be present for every company.
+
+Return SUPPORTED only when the passages contain direct evidence for all
+required parts of the question.
+Return UNSUPPORTED when the requested metric-year evidence is absent,
+the company is wrong, or only an estimate is available.
+Return UNCERTAIN only when the evidence is genuinely ambiguous.
+
+Reply with exactly one label:
+SUPPORTED
+UNSUPPORTED
+UNCERTAIN
+"""
+
+    try:
+        verifier = make_llm(
+            temperature=0.0,
+            thinking=False,
+            max_tokens=16
+        )
+        verification = verifier.invoke(verification_prompt)
+        verdict_text = str(
+            getattr(verification, "content", verification)
+        ).strip().upper()
+        first_line = verdict_text.splitlines()[0].strip() if verdict_text else ""
+        verdict = re.sub(r"[^A-Z_]", "", first_line)
+
+        # Reject only a clear UNSUPPORTED verdict.
+        if verdict == "UNSUPPORTED":
+            return []
+    except Exception:
+        # Preserve retrieval results if verification fails.
+        pass
+
+    return selected_chunks
 
 
 # =============================================================================
