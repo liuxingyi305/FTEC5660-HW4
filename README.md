@@ -147,3 +147,59 @@ These results are based on the public test dataset and do not represent the fina
 - LLM-based query parsing and evidence verification may occasionally produce incorrect decisions.
 - When multiple relevant figures appear in a report, the answer-generation component may still select an incorrect figure.
 - Public-test performance does not guarantee the same performance on the unseen private dataset.
+- 
+## 11. System Pipeline
+
+The system follows this workflow:
+
+```mermaid
+flowchart TD
+    A[HTML Company Reports] --> B[Table-to-Text Conversion]
+    B --> C[Document Chunking and Metadata Extraction]
+    C --> D[BM25 Index Construction]
+    E[User Question] --> F[LLM-based Query Parsing]
+    F --> G[Company, Year and Document Type Filtering]
+    D --> G
+    G --> H[Top-5 Evidence Retrieval]
+    H --> I[LLM-based Evidence Verification]
+    I -->|Sufficient Evidence| J[Answer Generation]
+    I -->|Insufficient Evidence| K[Return Empty List]
+    J --> L[Final Answer]
+```
+
+The pipeline combines document preprocessing, lexical retrieval, metadata filtering, evidence verification, and answer generation. The evidence verification step helps prevent the system from answering questions when the retrieved documents do not contain sufficient information.
+
+## 12. Task 5 – Controlled Experiment
+
+A controlled experiment was conducted to examine the effect of evidence verification prompt design.
+
+The experiment started with the original verification prompt. I then modified only the prompt instructions while keeping the retrieval method, dataset, model configuration, and other components unchanged.
+
+The revised prompt placed greater emphasis on:
+
+- Matching the requested company and financial metric.
+- Checking whether the evidence explicitly supports the requested fiscal year.
+- Distinguishing historical actual figures from forecasts and estimates.
+- Ensuring that all companies in a comparison question are supported by evidence.
+
+### Experimental Results
+
+The experiment was evaluated using the public test dataset.
+
+| Metric | Before Improvement | After Improvement |
+|---|---:|---:|
+| Answerable questions retained | 100.0% | 100.0% |
+| Unanswerable questions rejected | 71.4% | 92.9% |
+| Retrieval Recall@5 | 100.0% | 100.0% |
+
+Only the evidence verification prompt was changed in this experiment.
+
+## 13. Experimental Analysis
+
+The results show that improving the verification prompt increased the rejection rate for unanswerable questions from 71.4% to 92.9%, while maintaining a 100% retention rate for answerable questions.
+
+Recall@5 also remained at 100%, suggesting that the improvement came from more careful evidence verification rather than changes to the retrieval process.
+
+This experiment demonstrates that prompt design can affect the reliability of a RAG system. However, the experiment only evaluates one component of the system. Further experiments with different retrieval strategies would be needed to provide a more comprehensive comparison.
+
+The reported results are based on the public test dataset and may differ on the private evaluation dataset.
