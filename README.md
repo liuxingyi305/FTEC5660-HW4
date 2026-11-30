@@ -131,13 +131,11 @@ The following results were obtained on the public test dataset, which contains 4
 | Task 1.1 – Table Processing | 100.0% |
 | Task 1.2 – Document Chunking | 100.0% |
 | Task 2.1 – Valid Non-empty Retrieval | 100.0% |
-| Task 2.2 – Query Parsing | 95.0% |
+| Task 2.2 – Query Parsing | 100% |
 | Task 2.3 – Recall@5 | 100.0% |
 | Task 3 – Answerable Questions Retained | 100.0% |
 | Task 3 – Unanswerable Questions Rejected | 92.9% |
-| Task 4 – Answer Accuracy | 95.0% |
-
-The estimated public-test score was **72.79/75**.
+| Task 4 – Answer Accuracy | 96.0% |
 
 These results are based on the public test dataset and do not represent the final grade. Performance on the private evaluation dataset may differ.
 
